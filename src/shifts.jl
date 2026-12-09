@@ -83,7 +83,16 @@ function eigvals_3x3(Dᵢ, Dᵢ₊₁, Dᵢ₊₂, Eᵢ, Eᵢ₊₁; verbosity=0
     Z = -(Dᵢ + Dᵢ₊₁ - 2Dᵢ₊₂)*(b*(Dᵢ - 2Dᵢ₊₁ + Dᵢ₊₂) + 9Eᵢ^2) +
         9b*Eᵢ₊₁^2
 
-    c = (Z + √(complex(Z^2 + 4Y^3)))^(1/3)
+    # Choose the sign of the square root that gives the larger |c³|,
+    # to avoid cancellation, and a division by zero below when
+    # Z = -√(Z² + 4Y³) (e.g. Y = 0, Z < 0). The cubic shift is
+    # checked against LAPACK in the tests.
+    ρ = √(complex(Z^2 + 4Y^3))
+    c³ = abs(Z + ρ) ≥ abs(Z - ρ) ? Z + ρ : Z - ρ
+    # c³ = 0 only if Y = Z = 0, i.e. when all three eigenvalues
+    # coincide.
+    iszero(c³) && return a3, a3, a3
+    c = c³^(1/3)
     d = 1 + im*√3
     e = ∛2
 
