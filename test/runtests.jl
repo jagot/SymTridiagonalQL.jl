@@ -133,4 +133,5 @@ end
     end
 
     include("rotations.jl")
+    include("regressions.jl")
 end

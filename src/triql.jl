@@ -88,7 +88,7 @@ function cancellation_imminent(w, ι=100eps(real(w)))
 end
 
 @doc raw"""
-    cullum1996_sweep!(D, E, shift_mode, verbosity)
+    cullum1996_sweep!(D, E, shift_mode, verbosity; Qright=nothing, max_sweep_tries=10)
 
 Implementation of the CMTQL1 algorithm, as described in section 5.3 of
 
@@ -100,16 +100,34 @@ Implementation of the CMTQL1 algorithm, as described in section 5.3 of
 Specifically, this covers steps 3–4, since the other steps are taken
 care of by the driver routine [`triql!`](@ref).
 
+The rotations are complex orthogonal, and cannot be formed if the
+vector ``(G,F)`` is isotropic, i.e. ``G^2+F^2=0`` with ``(G,F)\neq0``
+(detected by [`cancellation_imminent`](@ref)). In this case, the sweep
+is abandoned, `D`, `E` and `Qright` are restored to their state on
+entry (the rotations are applied to `Qright` only once the sweep has
+succeeded), and the sweep is retried with a deterministically perturbed
+shift. An `ErrorException` is thrown if `max_sweep_tries` sweeps fail.
 """
-function cullum1996_sweep!(k, D, E, shift_mode, verbosity; Qright=nothing, max_sweep_tries=10)
+function cullum1996_sweep!(D, E, shift_mode, verbosity; Qright=nothing, max_sweep_tries=10)
     U = promote_type(eltype(D), eltype(E))
 
     M = length(D)
 
+    D₀ = copy(D)
+    E₀ = copy(E)
+    nrm = estimate_tridiag_norm(D, E)
+    σ = get_shift(D, E, shift_mode, verbosity=verbosity-2)
+
+    cs = Vector{U}(undef, M-1)
+    ss = Vector{U}(undef, M-1)
+
     for j = 1:max_sweep_tries
-        ϕ = (k == 0 ?
-            rand(promote_type(eltype(D), eltype(E)))*estimate_tridiag_norm(D, E) :
-            get_shift(D, E, shift_mode, verbosity=verbosity-2))
+        # The first try uses the shift as is, subsequent ones perturb
+        # it by an increasing amount, in different directions of the
+        # complex plane (the golden angle), which changes (G,F)
+        # without affecting the convergence (any shift is valid, it
+        # only influences the rate).
+        ϕ = σ + (j-1)*eps(real(U))^(1//4)*nrm*cis(2π*(j-1)/MathConstants.φ)
 
         s = one(U)
         c = -one(U)
@@ -122,7 +140,7 @@ function cullum1996_sweep!(k, D, E, shift_mode, verbosity; Qright=nothing, max_s
         fmt = nothing
         fmt′ = nothing
         if verbosity > 0
-            @info "Cullum & Willoughby sweep" j k ϕ M c s c^2 + s^2
+            @info "Cullum & Willoughby sweep" j M c s c^2 + s^2
             nd = length(digits(M))
             printfmtln("{1:>$(nd)s} | {2:22s} {3:22s} | {4:22s} {5:22s} {6:22s} {7:22s} | {8:22s} {9:22s}",
                        "i", "c", "s",
@@ -132,6 +150,7 @@ function cullum1996_sweep!(k, D, E, shift_mode, verbosity; Qright=nothing, max_s
             fmt′ = FormatExpr("{1:>$(nd)s} | {2:+0.3e}{3:+0.3e}im {4:+0.3e}{5:+0.3e}im")
         end
 
+        failed = false
         for i = M-1:-1:1
             # This is lagging one iteration behind, i.e. these are the
             # values F and E[i] would have from the previous rotation.
@@ -168,10 +187,14 @@ function cullum1996_sweep!(k, D, E, shift_mode, verbosity; Qright=nothing, max_s
                            real(s), imag(s))
 
             if cancellation_imminent(w)
-                @warn "Cancellation may occur, restarting sweep" w
-                k = 1
+                verbosity > 0 &&
+                    @warn "Cancellation may occur, restarting sweep with perturbed shift" w j
+                failed = true
                 break
             end
+
+            cs[i] = c
+            ss[i] = s
 
             verbosity > 1 && @show D[i], D[i+1]
             G = D[i+1] - ϕ
@@ -183,14 +206,20 @@ function cullum1996_sweep!(k, D, E, shift_mode, verbosity; Qright=nothing, max_s
             verbosity > 1 && @show D[i], D[i+1]
             G = B - c*rr
             verbosity > 1 && @show G
+        end
 
-            if !isnothing(Qright)
-                if verbosity > 1
-                    @info "Forming eigenvectors" i c s
-                    @show Qright[:,i]
-                    @show Qright[:,i+1]
-                end
+        if failed
+            # Undo the partial sweep; Qright has not been touched.
+            copyto!(D, D₀)
+            copyto!(E, E₀)
+            continue
+        end
 
+        if !isnothing(Qright)
+            for i = M-1:-1:1
+                c = cs[i]
+                s = ss[i]
+                verbosity > 1 && @info "Forming eigenvectors" i c s
                 qi = view(Qright, :, i)
                 qip1 = view(Qright, :, i+1)
                 for k = eachindex(qi)
@@ -198,19 +227,16 @@ function cullum1996_sweep!(k, D, E, shift_mode, verbosity; Qright=nothing, max_s
                     v = qip1[k]
                     qi[k] = -c*u + s*v
                     qip1[k] = s*u + c*v
-                    if verbosity > 1
-                        @show k
-                        display(parent(Qright))
-                    end
                 end
             end
         end
+
         D[1] -= ϕ
         E[1] = G
         E[M] = false
         return
     end
-    @warn "Successful sweep not accomplished in $(max_sweep_tries) tries"
+    error("Successful sweep not accomplished in $(max_sweep_tries) tries (isotropic rotation vectors)")
 end
 
 function triql!(D, E; Qright=nothing, max_iter=150, ϵ=eps(real(eltype(E))), verbosity=0, shift_mode=2, kwargs...)
@@ -249,7 +275,7 @@ function triql!(D, E; Qright=nothing, max_iter=150, ϵ=eps(real(eltype(E))), ver
             Es = view(E, sel)
             Qrights = isnothing(Qright) ? nothing : view(Qright, :, sel)
 
-            cullum1996_sweep!(n, Ds, Es, shift_mode, verbosity-2; Qright=Qrights, kwargs...)
+            cullum1996_sweep!(Ds, Es, shift_mode, verbosity-2; Qright=Qrights, kwargs...)
 
             if verbosity > 0
                 verbosity > 1 && display(SymTridiagonal(D, E))
